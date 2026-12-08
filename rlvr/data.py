@@ -1,5 +1,22 @@
 """Split tasks and calibrate offline group sampling."""
 
+from collections import deque
+import json
+import math
+
+from .prompting import prompt_hash
+
+_SPLIT_PRIORITY = {"heldout": 0, "dev": 1, "train_pool": 2}
+_VALID_SPLITS = frozenset(_SPLIT_PRIORITY)
+
+
+def _is_strict_int(value) -> bool:
+    return type(value) is int
+
+
+def _is_nonempty_str(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
 
 def expr_fingerprint(expr: str) -> str:
     """Trả biểu thức chuẩn hóa dưới dạng chuỗi, xem slide 88.
@@ -13,17 +30,77 @@ def expr_fingerprint(expr: str) -> str:
     gây ValueError, đối số không phải str gây TypeError.
     Ví dụ 3*(4+7) và (7+4)*3 đều cho ((4+7)*3).
     """
-    # Pseudo-code
-    # 1. Kiểm tra kiểu: không phải str -> TypeError.
-    # 2. Parse expr thành cây (tự viết parser, hoặc dùng ast.parse(mode="eval") rồi
-    #    chỉ cho phép: số nguyên, dấu trừ một ngôi trước số, +, -, *). Sai -> ValueError.
-    # 3. canonical(node):
-    #        lá số   -> str(int(giá trị))
-    #        nút op  -> left, right = canonical(con trái), canonical(con phải)
-    #                   nếu op là + hoặc *: sắp (left, right) theo thứ tự từ điển
-    #                   trả "(" + left + op + right + ")"
-    # 4. return canonical(gốc)
-    raise NotImplementedError("TODO CP1: expr_fingerprint")
+    if not isinstance(expr, str):
+        raise TypeError("Biểu thức phải là chuỗi str.")
+
+    length = len(expr)
+    pos = 0
+
+    def skip_ws() -> None:
+        nonlocal pos
+        while pos < length and expr[pos].isspace():
+            pos += 1
+
+    def parse_expr() -> str:
+        nonlocal pos
+        left = parse_term()
+        while True:
+            skip_ws()
+            if pos < length and expr[pos] in "+-":
+                op = expr[pos]
+                pos += 1
+                right = parse_term()
+                if op == "+":
+                    left, right = sorted((left, right))
+                left = f"({left}{op}{right})"
+            else:
+                break
+        return left
+
+    def parse_term() -> str:
+        nonlocal pos
+        left = parse_factor()
+        while True:
+            skip_ws()
+            if pos < length and expr[pos] == "*":
+                pos += 1
+                right = parse_factor()
+                left, right = sorted((left, right))
+                left = f"({left}*{right})"
+            else:
+                break
+        return left
+
+    def parse_factor() -> str:
+        nonlocal pos
+        skip_ws()
+        if pos >= length:
+            raise ValueError("Biểu thức kết thúc sớm.")
+        ch = expr[pos]
+        if ch == "(":
+            pos += 1
+            inner = parse_expr()
+            skip_ws()
+            if pos >= length or expr[pos] != ")":
+                raise ValueError("Thiếu dấu ngoặc đóng.")
+            pos += 1
+            return inner
+        start = pos
+        if ch == "-":
+            if pos + 1 >= length or not ("0" <= expr[pos + 1] <= "9"):
+                raise ValueError("Dấu âm phải đứng liền trước literal số nguyên ASCII.")
+            pos += 1
+        if pos >= length or not ("0" <= expr[pos] <= "9"):
+            raise ValueError(f"Ký tự không hợp lệ tại vị trí {pos}: {expr[pos]!r}")
+        while pos < length and "0" <= expr[pos] <= "9":
+            pos += 1
+        return str(int(expr[start:pos]))
+
+    result = parse_expr()
+    skip_ws()
+    if pos != length:
+        raise ValueError(f"Ký tự dư tại vị trí {pos}: {expr[pos:]!r}")
+    return result
 
 
 def build_splits(rows: list[dict], heldout_families: tuple[str, ...]) -> dict[str, list[dict]]:
@@ -41,15 +118,63 @@ def build_splits(rows: list[dict], heldout_families: tuple[str, ...]) -> dict[st
     trường, gồm cả trường split đầu vào. Không sửa rows.
     Ví dụ hai dòng train có expr 3*4 và 4*3, id a1 và a2, giữ a1.
     """
-    # Pseudo-code
-    # 1. Kiểm tra từng dòng (id, family, expr, prompt, split) -> ValueError nếu sai.
-    # 2. Duyệt rows theo id tăng dần (quy tắc tie-break khi trùng id: xem docstring).
-    # 3. Giữ ba tập đã thấy: id, prompt_hash(prompt) (import từ rlvr.prompting),
-    #    expr_fingerprint(expr). Trùng bất kỳ tập nào -> bỏ dòng.
-    # 4. split = "heldout" nếu family thuộc heldout_families, ngược lại dùng split
-    #    gốc (phải là train_pool hoặc dev).
-    # 5. return {"train_pool": [...], "dev": [...], "heldout": [...]}
-    raise NotImplementedError("TODO CP1: build_splits")
+    if not isinstance(rows, list):
+        raise ValueError("rows phải là list các dict.")
+    if isinstance(heldout_families, (str, bytes)) or not isinstance(heldout_families, (tuple, list, set, frozenset)):
+        raise ValueError("heldout_families phải là tập tên họ.")
+    heldout_set = set()
+    for fam in heldout_families:
+        if not _is_nonempty_str(fam):
+            raise ValueError("Tên họ heldout phải là str khác rỗng.")
+        heldout_set.add(fam)
+
+    prepared = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Mỗi phần tử trong rows phải là dict.")
+        task_id = row.get("id")
+        family = row.get("family")
+        expr = row.get("expr")
+        prompt = row.get("prompt")
+        split = row.get("split")
+        if not _is_nonempty_str(task_id) or not _is_nonempty_str(family):
+            raise ValueError("id và family phải là str khác rỗng.")
+        if not isinstance(expr, str):
+            raise ValueError("expr phải là str.")
+        fp = expr_fingerprint(expr)
+        if (not isinstance(prompt, list) or not prompt
+                or not all(isinstance(msg, dict) and isinstance(msg.get("role"), str)
+                           and isinstance(msg.get("content"), str) for msg in prompt)):
+            raise ValueError("prompt phải là danh sách message hợp lệ.")
+        if not isinstance(split, str) or split not in _VALID_SPLITS:
+            raise ValueError(f"split không hợp lệ: {split!r}")
+        if family in heldout_set:
+            target_split = "heldout"
+        else:
+            if split not in ("train_pool", "dev"):
+                raise ValueError(f"Họ không thuộc heldout không được có split {split!r}.")
+            target_split = split
+        try:
+            p_hash = prompt_hash(prompt)
+            canonical_json = json.dumps(row, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Dòng dữ liệu không thể tuần tự hóa JSON.") from exc
+        prepared.append((task_id, _SPLIT_PRIORITY[target_split], canonical_json, target_split, p_hash, fp, row))
+
+    prepared.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    result = {"train_pool": [], "dev": [], "heldout": []}
+    seen_ids = set()
+    seen_prompts = set()
+    seen_fps = set()
+    for task_id, _prio, _cjson, target_split, p_hash, fp, row in prepared:
+        if task_id in seen_ids or p_hash in seen_prompts or fp in seen_fps:
+            continue
+        seen_ids.add(task_id)
+        seen_prompts.add(p_hash)
+        seen_fps.add(fp)
+        result[target_split].append(row)
+    return result
 
 
 def zero_std_prob(p: float, G: int) -> float:
@@ -60,10 +185,38 @@ def zero_std_prob(p: float, G: int) -> float:
     có cùng p. Trả float là xác suất toàn đúng cộng xác suất toàn sai.
     p bằng 0 hoặc 1, hoặc G bằng 1, cho 1.0. Với p=0.5 và G=8, trả 0.0078125.
     """
-    # Pseudo-code
-    # 1. Kiểm tra miền của p và G -> ValueError.
-    # 2. return P(cả G mẫu đúng) + P(cả G mẫu sai)
-    raise NotImplementedError("TODO CP1: zero_std_prob")
+    if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or not (0.0 <= p <= 1.0):
+        raise ValueError("p phải là số hữu hạn trong [0, 1].")
+    if not _is_strict_int(G) or G < 1:
+        raise ValueError("G phải là int >= 1.")
+    pf = float(p)
+    return float((pf ** G) + ((1.0 - pf) ** G))
+
+
+def _validate_passrates(passrates: list[dict]) -> list[tuple[str, str, int]]:
+    if not isinstance(passrates, list):
+        raise ValueError("passrates phải là list các dict.")
+    parsed = []
+    seen_ids = set()
+    for row in passrates:
+        if not isinstance(row, dict):
+            raise ValueError("Mỗi dòng passrate phải là dict.")
+        task_id = row.get("id")
+        family = row.get("family")
+        c = row.get("c")
+        if not _is_nonempty_str(task_id) or not _is_nonempty_str(family):
+            raise ValueError("id và family phải là str khác rỗng.")
+        if task_id in seen_ids:
+            raise ValueError(f"Trùng ID trong passrates: {task_id}")
+        if not _is_strict_int(c) or not (0 <= c <= 8):
+            raise ValueError("c phải là int trong [0, 8].")
+        if "n" in row:
+            row_n = row["n"]
+            if not _is_strict_int(row_n) or row_n != 8:
+                raise ValueError("Trường n nếu có phải bằng 8.")
+        seen_ids.add(task_id)
+        parsed.append((task_id, family, c))
+    return parsed
 
 
 def select_training_ids(passrates: list[dict], n: int = 240, lo: int = 1, hi: int = 7,
@@ -82,14 +235,38 @@ def select_training_ids(passrates: list[dict], n: int = 240, lo: int = 1, hi: in
     Ví dụ họ a có a1 c=5 và a2 c=4, họ b có b1 c=1 và b2 c=4.
     Với n=4 và cân bằng theo họ, trả [a2, b2, a1, b1].
     """
-    # Pseudo-code
-    # 1. Kiểm tra miền tham số và từng dòng -> ValueError.
-    # 2. eligible = các dòng có lo <= c <= hi, sắp theo (abs(c - 4), id).
-    #    Ít hơn n dòng -> ValueError.
-    # 3. Nếu per_family=False: lấy n id đầu của eligible.
-    # 4. Ngược lại: gom eligible theo family; mỗi vòng duyệt family theo tên,
-    #    lấy id kế tiếp của family đó (bỏ family đã hết), đến khi đủ n.
-    raise NotImplementedError("TODO CP1: select_training_ids")
+    if not _is_strict_int(n) or n < 0:
+        raise ValueError("n phải là int không âm.")
+    if not _is_strict_int(lo) or not _is_strict_int(hi) or not (0 <= lo <= hi <= 8):
+        raise ValueError("lo và hi phải là int thỏa 0 <= lo <= hi <= 8.")
+    if type(per_family) is not bool:
+        raise ValueError("per_family phải là bool.")
+
+    parsed = _validate_passrates(passrates)
+    eligible = [item for item in parsed if lo <= item[2] <= hi]
+    if len(eligible) < n:
+        raise ValueError("Không đủ số dòng đạt điều kiện để chọn n ID.")
+    if n == 0:
+        return []
+
+    eligible.sort(key=lambda item: (abs(item[2] - 4), item[0]))
+    if not per_family:
+        return [item[0] for item in eligible[:n]]
+
+    by_family: dict[str, deque[str]] = {}
+    for task_id, family, _c in eligible:
+        by_family.setdefault(family, deque()).append(task_id)
+
+    family_names = sorted(by_family)
+    selected: list[str] = []
+    while len(selected) < n:
+        for family in family_names:
+            queue = by_family[family]
+            if queue:
+                selected.append(queue.popleft())
+                if len(selected) == n:
+                    break
+    return selected
 
 
 def predict_zero_std(passrates: list[dict], ids: list[str], G: int = 8) -> float:
@@ -101,8 +278,25 @@ def predict_zero_std(passrates: list[dict], ids: list[str], G: int = 8) -> float
     ngoài miền gây ValueError. Danh sách ID rỗng trả 0.0.
     Ví dụ một ID có c=4 với G=8 cho 0.0078125.
     """
-    # Pseudo-code
-    # 1. Tạo dict id -> c, kiểm id thiếu hoặc lặp -> ValueError.
-    # 2. Với mỗi id trong ids: p = c / 8, tính zero_std_prob(p, G).
-    # 3. return trung bình (ids rỗng -> 0.0)
-    raise NotImplementedError("TODO CP1: predict_zero_std")
+    if not _is_strict_int(G) or G < 1:
+        raise ValueError("G phải là int >= 1.")
+    if not isinstance(ids, list):
+        raise ValueError("ids phải là list các str.")
+
+    parsed = _validate_passrates(passrates)
+    by_id = {task_id: c for task_id, _family, c in parsed}
+
+    seen_req = set()
+    for task_id in ids:
+        if not _is_nonempty_str(task_id):
+            raise ValueError("Mỗi ID phải là str khác rỗng.")
+        if task_id in seen_req:
+            raise ValueError(f"Trùng ID trong ids: {task_id}")
+        if task_id not in by_id:
+            raise ValueError(f"Thiếu ID trong passrates: {task_id}")
+        seen_req.add(task_id)
+
+    if not ids:
+        return 0.0
+    total = sum(zero_std_prob(by_id[task_id] / 8.0, G) for task_id in ids)
+    return total / len(ids)
